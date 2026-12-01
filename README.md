@@ -1,4 +1,4 @@
-# sh2dc_gamepad_fix
+# SH2: DC Gamepad Fix
 
 A `dinput8.dll` proxy that lets **Silent Hill 2: Director's Cut/Enhanced Edition** 
 use any controller that [SDL3](https://libsdl.org) supports, by presenting it to the game as a 

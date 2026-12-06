@@ -1,8 +1,6 @@
 // dinput8 proxy -> exposes an SDL3 gamepad as a virtual DirectInput8 joystick.
 // Build as 32-bit (sh2pc.exe is x86). Link: dxguid.lib, SDL3.lib
 //
-// Settings live in sh2input.ini next to this DLL (auto-created on first run,
-// hot-reloaded while the game is running).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -30,7 +28,7 @@ static const GUID GUID_SDLPad =
 static HMODULE          g_hModule = nullptr;
 static CRITICAL_SECTION g_cs;
 
-// =================================================================== config
+// ----- Config -----
 static const int kNumButtons = 32;     // DI buttons exposed by the virtual device
 
 struct BtnSrc { const char* key; SDL_GamepadButton sdl; int def; };
@@ -94,9 +92,6 @@ static char   g_iniPath[MAX_PATH] = "";
 static char   g_logPath[MAX_PATH] = "sh2input.log";
 static char   g_dllDir[MAX_PATH]  = "";
 static bool   g_cfgLoaded = false;
-static bool   g_reopenPad = false;
-static FILETIME g_iniTime = {};
-static DWORD  g_lastIniCheck = 0;
 
 // ------------------------------------------------------------------ logging
 static void Log(const char* fmt, ...)
@@ -148,106 +143,10 @@ static int IniAxis(const char* sec, const char* key, const char* def)
 }
 static float Clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
-static void WriteDefaultIni()
-{
-    FILE* f = fopen(g_iniPath, "w");
-    if (!f) return;
-    fputs(
-R"(; sh2input.ini  -- changes are picked up automatically while the game runs.
-; Lines starting with ; are comments. Do not put comments after a value.
-
-[General]
-; Write sh2input.log (useful for troubleshooting)
-Logging=0
-; Hide the physical DirectInput controllers so the game only sees the SDL pad
-HideRealPads=1
-; Report the virtual pad even when no controller is plugged in (allows hot-plugging)
-AlwaysPresent=1
-; Which SDL gamepad to use if several are connected (0 = first)
-GamepadIndex=0
-; Optional SDL controller mapping database (gamecontrollerdb.txt). Relative paths are
-; relative to this DLL. Read once at startup, so restart the game after changing it.
-MappingsFile=gamecontrollerdb.txt
-
-[Buttons]
-; Value = DirectInput button number the game sees (0-31), or -1 to disable.
-; Several inputs may be mapped to the same number.
-A=1
-B=2
-X=0
-Y=3
-LeftShoulder=4
-RightShoulder=5
-LeftTriggerButton=6
-RightTriggerButton=7
-Back=8
-Start=9
-LeftStick=10
-RightStick=11
-DPadUp=-1
-DPadDown=-1
-DPadLeft=-1
-DPadRight=-1
-Guide=12
-Misc1=13
-Touchpad=13
-RightPaddle1=14
-LeftPaddle1=15
-RightPaddle2=16
-LeftPaddle2=17
-
-[DPad]
-; 1 = also report the D-pad as a POV hat (buttons above still apply)
-UsePOV=1
-
-[Sticks]
-; Deadzones are 0.0 - 1.0 of full stick travel
-LeftDeadzone=0.10
-RightDeadzone=0.10
-TriggerDeadzone=0.05
-; How far a trigger must be pulled (0-1) to count as a button press
-TriggerThreshold=0.50
-; Stick travel (0-1) at which output reaches maximum. Lower = reach max sooner.
-OuterLimit=1.00
-; 1 = circular deadzone, 0 = independent per-axis deadzone
-RadialDeadzone=1
-; Also apply the deadzone value the game requests via DirectInput (usually leave 0)
-HonorGameDeadzone=0
-; Swap left and right sticks
-SwapSticks=0
-InvertLeftX=0
-InvertLeftY=0
-InvertRightX=0
-InvertRightY=0
-
-[Axes]
-; Which DirectInput axis each input is sent to: X, Y, Z, Rx, Ry, Rz or None
-LeftStickX=X
-LeftStickY=Y
-RightStickX=Z
-RightStickY=Rz
-; 1 = one combined trigger axis (LT positive, RT negative, like Xbox DirectInput)
-; 0 = separate axes (rest position = minimum)
-CombinedTriggers=0
-TriggerAxis=None
-LeftTriggerAxis=None
-RightTriggerAxis=None
-
-[Rumble]
-Enabled=1
-; Overall multiplier (0.0 - 1.0+)
-Strength=1.00
-; Multipliers for the heavy (low frequency) and light (high frequency) motors. 0 disables a motor.
-LowFrequencyScale=1.00
-HighFrequencyScale=1.00
-)", f);
-    fclose(f);
-}
-
 static void LoadConfig()
 {
     Config c;
-    c.log           = IniBool("General", "Logging", true);
+    c.log           = IniBool("General", "Logging", false);
     c.hideReal      = IniBool("General", "HideRealPads", true);
     c.alwaysPresent = IniBool("General", "AlwaysPresent", true);
     c.padIndex      = std::max(0, IniInt("General", "GamepadIndex", 0));
@@ -290,7 +189,6 @@ static void LoadConfig()
     c.rumbleHigh     = std::max(0.0f, IniFloat("Rumble", "HighFrequencyScale", 1.0f));
 
     g_cfg = c;
-    g_reopenPad = true;
     Log("Config loaded from %s", g_iniPath);
 }
 
@@ -308,27 +206,10 @@ static void EnsureConfig()
     strcpy(g_iniPath, dir); strcat(g_iniPath, "sh2input.ini");
     strcpy(g_logPath, dir); strcat(g_logPath, "sh2input.log");
 
-    if (GetFileAttributesA(g_iniPath) == INVALID_FILE_ATTRIBUTES) WriteDefaultIni();
-    LoadConfig();
-
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (GetFileAttributesExA(g_iniPath, GetFileExInfoStandard, &fa)) g_iniTime = fa.ftLastWriteTime;
+    LoadConfig();   // the ini is read once; a missing file simply gives the built-in defaults
 }
 
-static void CheckConfigReload()
-{
-    DWORD now = GetTickCount();
-    if (now - g_lastIniCheck < 1000) return;
-    g_lastIniCheck = now;
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExA(g_iniPath, GetFileExInfoStandard, &fa)) return;
-    if (CompareFileTime(&fa.ftLastWriteTime, &g_iniTime) != 0) {
-        g_iniTime = fa.ftLastWriteTime;
-        LoadConfig();
-    }
-}
-
-// =================================================================== SDL side
+// ----- SDL -----
 struct Snapshot
 {
     float axis[6] = {};          // X,Y,Z,Rx,Ry,Rz in [-1,1]
@@ -367,15 +248,13 @@ static void UpdatePad()
 {
     EnsureConfig();
     EnsureSDL();
-    CheckConfigReload();
     SDL_UpdateGamepads();
 
-    if (g_pad && (!SDL_GamepadConnected(g_pad) || g_reopenPad)) {
+    if (g_pad && !SDL_GamepadConnected(g_pad)) {
         SDL_RumbleGamepad(g_pad, 0, 0, 0);
         SDL_CloseGamepad(g_pad);
         g_pad = nullptr;
     }
-    g_reopenPad = false;
 
     if (!g_pad) {
         int n = 0;
@@ -467,7 +346,7 @@ static void ReadPad(Snapshot& s)
     }
 }
 
-// =================================================================== force feedback -> rumble
+// ----- Force Feedback -> Rumble -----
 struct EffDesc { const GUID* guid; DWORD type; const char* name; };
 static const EffDesc kEffects[] = {
     { &GUID_ConstantForce, DIEFT_CONSTANTFORCE, "Constant Force" },
@@ -653,7 +532,7 @@ static void UpdateRumble()
     }
 }
 
-// =================================================================== virtual device
+// ----- Virtual Device -----
 enum class Kind { None, Axis, Slider, Pov, Button };
 struct Slot { DWORD ofs; Kind kind; int idx; };
 
@@ -928,7 +807,7 @@ public:
     HRESULT STDMETHODCALLTYPE RunControlPanel(HWND, DWORD) override { return DI_OK; }
     HRESULT STDMETHODCALLTYPE Initialize(HINSTANCE, DWORD, REFGUID) override { return DI_OK; }
 
-    // ---- force feedback
+    // ----- Force Feedback -----
     HRESULT STDMETHODCALLTYPE CreateEffect(REFGUID g, LPCDIEFFECT e, LPDIRECTINPUTEFFECT* pp, LPUNKNOWN) override
     {
         LogGuid("CreateEffect", g);
@@ -977,7 +856,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetImageInfo(LPDIDEVICEIMAGEINFOHEADERA) override { return DIERR_UNSUPPORTED; }
 };
 
-// =================================================================== IDirectInput8A wrapper
+// ----- IDirectInput8A Wrapper -----
 struct EnumCtx { LPDIENUMDEVICESCALLBACKA cb; LPVOID ref; };
 
 static BOOL CALLBACK FilterCb(LPCDIDEVICEINSTANCEA inst, LPVOID ctx)
@@ -1072,7 +951,7 @@ public:
     { return m_real->ConfigureDevices(a, b, c, d); }
 };
 
-// =================================================================== exported entry point
+// ----- Exported Entry Point -----
 typedef HRESULT(WINAPI* PFN_DirectInput8Create)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
 static PFN_DirectInput8Create g_realCreate = nullptr;
 

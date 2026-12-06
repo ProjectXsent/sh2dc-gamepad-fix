@@ -11,11 +11,10 @@ gamepad instead of whatever mix of physical DirectInput devices Windows reports.
 
 - Exposes the first (or a chosen) SDL3 gamepad as a virtual DirectInput8 joystick
 - Optionally hides the real DirectInput controllers so the game only sees the SDL pad
-- Hot-plugging: the virtual pad can stay present even with no controller connected
+- Hotplugging: the virtual pad can stay present even with no controller connected
 - Fully remappable buttons, axes, D-pad (buttons and/or POV hat) and triggers
 - Deadzones (radial or per-axis), outer limit, stick swap and per-axis inversion
 - Rumble through DirectInput force feedback, with strength and per-motor scaling
-- `sh2input.ini` is **hot-reloaded** while the game is running
 - Optional `gamecontrollerdb.txt` for controllers SDL3 doesn't know yet
 - Optional log file for troubleshooting
 
@@ -28,7 +27,7 @@ gamepad instead of whatever mix of physical DirectInput devices Windows reports.
    | --- | --- |
    | `dinput8.dll` | The proxy |
    | `SDL3.dll` | **32-bit** build. Not needed if SDL3 was linked statically |
-   | `sh2input.ini` | Settings. Created with defaults on first run if missing |
+   | `sh2input.ini` | Configuration file |
    | `gamecontrollerdb.txt` | Optional, see [Controller database](#controller-database) |
 
 3. Start the game. To uninstall, delete the files above.

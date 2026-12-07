@@ -1,12 +1,16 @@
 // dinput8 proxy -> exposes an SDL3 gamepad as a virtual DirectInput8 joystick.
 // Build as 32-bit (sh2pc.exe is x86). Link: dxguid.lib, SDL3.lib
 //
+// Settings live in sh2input.ini next to this DLL (read once at startup).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
+#include <mmsystem.h>
 #include <dinput.h>
+
+#pragma comment(lib, "winmm.lib")
 
 #ifndef DIDFT_OPTIONAL
 #define DIDFT_OPTIONAL 0x80000000
@@ -19,6 +23,7 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <atomic>
 #include <algorithm>
 
 // Our virtual device GUID
@@ -26,9 +31,11 @@ static const GUID GUID_SDLPad =
 { 0x5d1c3a10, 0x7e21, 0x4b6a, { 0x9a, 0x0c, 0x53, 0x44, 0x4c, 0x33, 0x50, 0x41 } };
 
 static HMODULE          g_hModule = nullptr;
-static CRITICAL_SECTION g_cs;
+static CRITICAL_SECTION g_cs;        // guards the active rumble effect list
+static CRITICAL_SECTION g_snapCs;    // guards the input snapshot shared with the worker thread
+static CRITICAL_SECTION g_logCs;     // guards the log file (written from two threads)
 
-// ----- Config -----
+// =================================================================== config
 static const int kNumButtons = 32;     // DI buttons exposed by the virtual device
 
 struct BtnSrc { const char* key; SDL_GamepadButton sdl; int def; };
@@ -97,14 +104,17 @@ static bool   g_cfgLoaded = false;
 static void Log(const char* fmt, ...)
 {
     if (!g_cfg.log) return;
+    EnterCriticalSection(&g_logCs);
     static FILE* f = nullptr;
     if (!f) f = fopen(g_logPath, "w");
-    if (!f) return;
-    va_list va; va_start(va, fmt);
-    vfprintf(f, fmt, va);
-    va_end(va);
-    fputc('\n', f);
-    fflush(f);
+    if (f) {
+        va_list va; va_start(va, fmt);
+        vfprintf(f, fmt, va);
+        va_end(va);
+        fputc('\n', f);
+        fflush(f);
+    }
+    LeaveCriticalSection(&g_logCs);
 }
 
 static void LogGuid(const char* tag, REFGUID g)
@@ -146,7 +156,7 @@ static float Clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 static void LoadConfig()
 {
     Config c;
-    c.log           = IniBool("General", "Logging", false);
+    c.log           = IniBool("General", "Logging", true);
     c.hideReal      = IniBool("General", "HideRealPads", true);
     c.alwaysPresent = IniBool("General", "AlwaysPresent", true);
     c.padIndex      = std::max(0, IniInt("General", "GamepadIndex", 0));
@@ -209,7 +219,7 @@ static void EnsureConfig()
     LoadConfig();   // the ini is read once; a missing file simply gives the built-in defaults
 }
 
-// ----- SDL -----
+// =================================================================== SDL side
 struct Snapshot
 {
     float axis[6] = {};          // X,Y,Z,Rx,Ry,Rz in [-1,1]
@@ -217,57 +227,10 @@ struct Snapshot
     bool  btn[32] = {};
 };
 
+// g_pad and every SDL call belong to the worker thread (see "worker thread" below).
+// The game's threads only ever see the Snapshot the worker publishes.
 static SDL_Gamepad* g_pad = nullptr;
-static bool         g_sdlReady = false;
-
-static void UpdateRumble();      // defined after VirtualEffect
-
-static void EnsureSDL()
-{
-    if (g_sdlReady) return;
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
-        Log("SDL_Init failed: %s", SDL_GetError());
-    } else {
-        char name[MAX_PATH];
-        IniStr("General", "MappingsFile", "gamecontrollerdb.txt", name, sizeof(name));
-        if (name[0]) {
-            char path[MAX_PATH * 2];
-            bool absolute = (name[0] == '\\' || name[0] == '/' || name[1] == ':');
-            if (absolute) snprintf(path, sizeof(path), "%s", name);
-            else          snprintf(path, sizeof(path), "%s%s", g_dllDir, name);
-            int n = SDL_AddGamepadMappingsFromFile(path);
-            if (n < 0) Log("Mappings file not loaded (%s): %s", path, SDL_GetError());
-            else       Log("Loaded %d gamepad mappings from %s", n, path);
-        }
-    }
-    g_sdlReady = true;
-}
-
-static void UpdatePad()
-{
-    EnsureConfig();
-    EnsureSDL();
-    SDL_UpdateGamepads();
-
-    if (g_pad && !SDL_GamepadConnected(g_pad)) {
-        SDL_RumbleGamepad(g_pad, 0, 0, 0);
-        SDL_CloseGamepad(g_pad);
-        g_pad = nullptr;
-    }
-
-    if (!g_pad) {
-        int n = 0;
-        SDL_JoystickID* ids = SDL_GetGamepads(&n);
-        if (ids && n > 0) {
-            int idx = g_cfg.padIndex < n ? g_cfg.padIndex : 0;
-            g_pad = SDL_OpenGamepad(ids[idx]);
-            if (g_pad) Log("Opened gamepad: %s", SDL_GetGamepadName(g_pad));
-        }
-        SDL_free(ids);
-    }
-    UpdateRumble();
-}
+static void WakeWorker();        // defined after UpdateRumble
 
 static float Norm(Sint16 v) { return v < 0 ? v / 32768.0f : v / 32767.0f; }
 
@@ -290,7 +253,7 @@ static void ApplyStick(float& x, float& y, float dz)
     }
 }
 
-static void ReadPad(Snapshot& s)
+static void SamplePad(Snapshot& s)      // worker thread: read the live SDL pad
 {
     s = Snapshot();
     if (!g_pad) return;
@@ -346,7 +309,7 @@ static void ReadPad(Snapshot& s)
     }
 }
 
-// ----- Force Feedback -> Rumble -----
+// =================================================================== force feedback -> rumble
 struct EffDesc { const GUID* guid; DWORD type; const char* name; };
 static const EffDesc kEffects[] = {
     { &GUID_ConstantForce, DIEFT_CONSTANTFORCE, "Constant Force" },
@@ -467,7 +430,7 @@ public:
         Apply(e, flags);
         Log("Effect SetParameters flags=0x%lx duration=%lu gain=%lu", flags, m_duration, m_gain);
         if (flags & DIEP_START) Start(1, 0);
-        else UpdateRumble();
+        else WakeWorker();
         return DI_OK;
     }
     HRESULT STDMETHODCALLTYPE Start(DWORD iterations, DWORD) override
@@ -479,10 +442,10 @@ public:
         if (std::find(g_active.begin(), g_active.end(), this) == g_active.end()) g_active.push_back(this);
         LeaveCriticalSection(&g_cs);
         Log("Effect Start iter=%lu level=%.2f", iterations, Level());
-        UpdateRumble();
+        WakeWorker();
         return DI_OK;
     }
-    HRESULT STDMETHODCALLTYPE Stop() override { Deactivate(); UpdateRumble(); return DI_OK; }
+    HRESULT STDMETHODCALLTYPE Stop() override { Deactivate(); WakeWorker(); return DI_OK; }
     HRESULT STDMETHODCALLTYPE GetEffectStatus(LPDWORD s) override
     {
         if (!s) return E_POINTER;
@@ -502,9 +465,14 @@ static void StopAllEffects()
     for (auto* e : g_active) e->m_playing = false;
     g_active.clear();
     LeaveCriticalSection(&g_cs);
-    UpdateRumble();
+    WakeWorker();
 }
 
+static Uint16    g_rumLo = 0, g_rumHi = 0;   // last values sent to the pad
+static ULONGLONG g_rumSent = 0;
+
+// Worker thread only. Sends rumble to the pad when the level changes, plus a keepalive
+// (each SDL rumble call lasts 250 ms), instead of re-sending on every update.
 static void UpdateRumble()
 {
     float lvl = 0;
@@ -517,22 +485,159 @@ static void UpdateRumble()
     }
     LeaveCriticalSection(&g_cs);
 
-    if (!g_pad || !g_cfg.rumble) { g_rumbling = false; return; }
+    if (!g_pad || !g_cfg.rumble) { g_rumbling = false; g_rumLo = g_rumHi = 0; return; }
 
+    Uint16 lo = 0, hi = 0;
     if (lvl > 0) {
         auto motor = [&](float scale) {
             float v = lvl * g_cfg.rumbleStrength * scale;
             return (Uint16)(fminf(v, 1.0f) * 65535.0f);
         };
-        SDL_RumbleGamepad(g_pad, motor(g_cfg.rumbleLow), motor(g_cfg.rumbleHigh), 250);
-        g_rumbling = true;
+        lo = motor(g_cfg.rumbleLow);
+        hi = motor(g_cfg.rumbleHigh);
+    }
+
+    if (lo || hi) {
+        if (lo != g_rumLo || hi != g_rumHi || now - g_rumSent >= 100) {
+            SDL_RumbleGamepad(g_pad, lo, hi, 250);
+            g_rumLo = lo; g_rumHi = hi; g_rumSent = now;
+            g_rumbling = true;
+        }
     } else if (g_rumbling) {
         SDL_RumbleGamepad(g_pad, 0, 0, 0);
+        g_rumLo = g_rumHi = 0;
         g_rumbling = false;
     }
 }
 
-// ----- Virtual Device -----
+// =================================================================== worker thread
+// SDL is initialised and polled on one dedicated thread, so the game's threads never run
+// SDL's device detection and driver code. The worker publishes a Snapshot of the pad
+// (plus a "pad present" flag) that the DirectInput methods simply read.
+static const DWORD kPollMs = 2;                 // worker poll interval
+
+static Snapshot          g_snap;                // latest sampled state, guarded by g_snapCs
+static std::atomic<bool> g_padPresent{false};
+static std::atomic<bool> g_workerReady{false};  // true after the worker's first poll
+static HANDLE            g_wake = nullptr;      // wakes the worker early (rumble changes)
+static HANDLE            g_ready = nullptr;
+static bool              g_workerStarted = false;
+
+static void WakeWorker() { if (g_wake) SetEvent(g_wake); }
+
+static bool InitSDL()
+{
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+        Log("SDL_Init failed: %s", SDL_GetError());
+        return false;
+    }
+    // We poll with SDL_UpdateGamepads and never pump SDL's event queue, so turn the
+    // events off instead of letting them pile up unread.
+    SDL_SetGamepadEventsEnabled(false);
+    SDL_SetJoystickEventsEnabled(false);
+
+    char name[MAX_PATH];
+    IniStr("General", "MappingsFile", "gamecontrollerdb.txt", name, sizeof(name));
+    if (name[0]) {
+        char path[MAX_PATH * 2];
+        bool absolute = (name[0] == '\\' || name[0] == '/' || name[1] == ':');
+        if (absolute) snprintf(path, sizeof(path), "%s", name);
+        else          snprintf(path, sizeof(path), "%s%s", g_dllDir, name);
+        int n = SDL_AddGamepadMappingsFromFile(path);
+        if (n < 0) Log("Mappings file not loaded (%s): %s", path, SDL_GetError());
+        else       Log("Loaded %d gamepad mappings from %s", n, path);
+    }
+    return true;
+}
+
+static void PumpPad()
+{
+    SDL_UpdateGamepads();
+
+    if (g_pad && !SDL_GamepadConnected(g_pad)) {
+        SDL_RumbleGamepad(g_pad, 0, 0, 0);
+        SDL_CloseGamepad(g_pad);
+        g_pad = nullptr;
+        g_rumbling = false; g_rumLo = g_rumHi = 0;
+        Log("Gamepad disconnected");
+    }
+
+    if (!g_pad) {
+        int n = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&n);
+        if (ids && n > 0) {
+            int idx = g_cfg.padIndex < n ? g_cfg.padIndex : 0;
+            g_pad = SDL_OpenGamepad(ids[idx]);
+            if (g_pad) {
+                g_rumbling = false; g_rumLo = g_rumHi = 0;
+                Log("Opened gamepad: %s", SDL_GetGamepadName(g_pad));
+            }
+        }
+        SDL_free(ids);
+    }
+}
+
+static DWORD WINAPI PadThread(LPVOID)
+{
+    timeBeginPeriod(1);                 // so the 2 ms wait below really is ~2 ms
+    if (!InitSDL()) {
+        g_workerReady = true;
+        SetEvent(g_ready);
+        timeEndPeriod(1);
+        return 0;
+    }
+
+    for (;;) {
+        PumpPad();
+        UpdateRumble();
+
+        Snapshot s;
+        SamplePad(s);
+        EnterCriticalSection(&g_snapCs);
+        g_snap = s;
+        LeaveCriticalSection(&g_snapCs);
+        g_padPresent = (g_pad != nullptr);
+
+        if (!g_workerReady.load()) { g_workerReady = true; SetEvent(g_ready); }
+        WaitForSingleObject(g_wake, kPollMs);
+    }
+}
+
+// Starts the worker on first use (never from DllMain) and waits for its first poll, so the
+// first device enumeration already knows whether a pad is connected.
+static void EnsureWorker()
+{
+    if (g_workerReady.load()) return;
+    EnsureConfig();
+
+    EnterCriticalSection(&g_cs);
+    if (!g_workerStarted) {
+        g_workerStarted = true;
+        g_wake  = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        g_ready = CreateEventA(nullptr, TRUE,  FALSE, nullptr);
+        HANDLE th = CreateThread(nullptr, 0, PadThread, nullptr, 0, nullptr);
+        if (th) CloseHandle(th);
+        else { Log("Failed to start the pad worker thread"); g_workerReady = true; }
+    }
+    LeaveCriticalSection(&g_cs);
+
+    if (!g_workerReady.load() && WaitForSingleObject(g_ready, 3000) == WAIT_TIMEOUT) {
+        Log("Pad worker did not finish its first poll within 3 s");
+        g_workerReady = true;           // don't block the game again
+    }
+}
+
+static void UpdatePad() { EnsureWorker(); }   // the DirectInput methods only need the worker running
+
+static void ReadPad(Snapshot& s)
+{
+    EnterCriticalSection(&g_snapCs);
+    s = g_snap;
+    LeaveCriticalSection(&g_snapCs);
+}
+
+// =================================================================== virtual device
 enum class Kind { None, Axis, Slider, Pov, Button };
 struct Slot { DWORD ofs; Kind kind; int idx; };
 
@@ -807,7 +912,7 @@ public:
     HRESULT STDMETHODCALLTYPE RunControlPanel(HWND, DWORD) override { return DI_OK; }
     HRESULT STDMETHODCALLTYPE Initialize(HINSTANCE, DWORD, REFGUID) override { return DI_OK; }
 
-    // ----- Force Feedback -----
+    // ---- force feedback
     HRESULT STDMETHODCALLTYPE CreateEffect(REFGUID g, LPCDIEFFECT e, LPDIRECTINPUTEFFECT* pp, LPUNKNOWN) override
     {
         LogGuid("CreateEffect", g);
@@ -856,7 +961,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetImageInfo(LPDIDEVICEIMAGEINFOHEADERA) override { return DIERR_UNSUPPORTED; }
 };
 
-// ----- IDirectInput8A Wrapper -----
+// =================================================================== IDirectInput8A wrapper
 struct EnumCtx { LPDIENUMDEVICESCALLBACKA cb; LPVOID ref; };
 
 static BOOL CALLBACK FilterCb(LPCDIDEVICEINSTANCEA inst, LPVOID ctx)
@@ -893,7 +998,7 @@ public:
         LogGuid("CreateDevice", g);
         if (IsEqualGUID(g, GUID_SDLPad)) {
             if (!pp) return E_POINTER;
-            EnsureSDL();
+            EnsureWorker();
             *pp = new VirtualPad();
             return DI_OK;
         }
@@ -922,7 +1027,7 @@ public:
 
         if (gameClass) {
             UpdatePad();
-            if (g_cfg.alwaysPresent || g_pad) {
+            if (g_cfg.alwaysPresent || g_padPresent.load()) {
                 DIDEVICEINSTANCEA inst; memset(&inst, 0, sizeof(inst)); inst.dwSize = sizeof(inst);
                 inst.guidInstance = GUID_SDLPad;
                 inst.guidProduct  = { 0x028E045E, 0, 0, { 0, 0, 'P', 'I', 'D', 'V', 'I', 'D' } };
@@ -951,7 +1056,7 @@ public:
     { return m_real->ConfigureDevices(a, b, c, d); }
 };
 
-// ----- Exported Entry Point -----
+// =================================================================== exported entry point
 typedef HRESULT(WINAPI* PFN_DirectInput8Create)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
 static PFN_DirectInput8Create g_realCreate = nullptr;
 
@@ -982,6 +1087,12 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
         g_hModule = h;
         DisableThreadLibraryCalls(h);
         InitializeCriticalSection(&g_cs);
+        InitializeCriticalSection(&g_snapCs);
+        InitializeCriticalSection(&g_logCs);
+        // Keep this DLL loaded for the life of the process: the worker thread runs code from it.
+        HMODULE pinned = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCSTR)&DllMain, &pinned);
     }
     return TRUE;
 }

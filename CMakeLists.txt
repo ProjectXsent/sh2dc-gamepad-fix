@@ -12,7 +12,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 find_package(SDL3 REQUIRED CONFIG)
 
-add_library(dinput8 SHARED dllmain.cpp)
+add_library(dinput8 SHARED src/sh2_dllmain.cpp)
 set_target_properties(dinput8 PROPERTIES PREFIX "" CXX_STANDARD 17)
 target_compile_definitions(dinput8 PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 
